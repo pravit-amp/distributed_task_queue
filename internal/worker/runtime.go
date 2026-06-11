@@ -75,6 +75,11 @@ func (r *Runtime) Run(ctx context.Context) error {
 		n = 1
 	}
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.runHeartbeat(ctx)
+	}()
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {

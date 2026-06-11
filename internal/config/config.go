@@ -16,9 +16,10 @@ type Config struct {
 	RedisKeyPrefix     string
 	OrchestratorListen string
 	ReconcileInterval  time.Duration
-	WorkerID             string
-	WorkerConcurrency    int
-	LeaseDuration        time.Duration
+	WorkerID                string
+	WorkerConcurrency       int
+	WorkerHeartbeatInterval time.Duration
+	LeaseDuration           time.Duration
 	RetryBackoff         time.Duration
 	// StaleRunningAfter is the minimum time a task may stay status=running before the
 	// reconciler considers reclaiming it when the Redis lease key is absent.
@@ -34,7 +35,8 @@ func Load() (Config, error) {
 		ReconcileInterval:  30 * time.Second,
 		LeaseDuration:      30 * time.Second,
 		RetryBackoff:       5 * time.Second,
-		WorkerConcurrency:  1,
+		WorkerConcurrency:       1,
+		WorkerHeartbeatInterval: 30 * time.Second,
 	}
 
 	if v := os.Getenv("CRDB_DSN"); v == "" {
@@ -82,6 +84,17 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("WORKER_CONCURRENCY must be a positive integer")
 		}
 		c.WorkerConcurrency = n
+	}
+
+	if v := os.Getenv("WORKER_HEARTBEAT_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("WORKER_HEARTBEAT_INTERVAL: %w", err)
+		}
+		if d < time.Second {
+			return Config{}, fmt.Errorf("WORKER_HEARTBEAT_INTERVAL must be at least 1s")
+		}
+		c.WorkerHeartbeatInterval = d
 	}
 
 	c.WorkerID = os.Getenv("WORKER_ID")

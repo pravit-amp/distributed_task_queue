@@ -155,3 +155,70 @@ func TestIntegration_GetTask_notFound(t *testing.T) {
 		t.Fatalf("status: got %d want 404", resp.StatusCode)
 	}
 }
+
+func TestIntegration_ListWorkers(t *testing.T) {
+	dsn := os.Getenv("CRDB_DSN")
+	if dsn == "" {
+		t.Skip("CRDB_DSN not set")
+	}
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Skipf("database unavailable: %v", err)
+	}
+
+	workerID := "itest-worker-" + uuid.NewString()
+	if err := db.UpsertWorkerHeartbeat(ctx, pool, workerID, "test-host", []byte(`{"concurrency":2}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "127.0.0.1:6379"
+	}
+	rdb := appredis.New(redisAddr)
+	t.Cleanup(func() { _ = rdb.Close() })
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Skipf("redis unavailable: %v", err)
+	}
+
+	srv := &orchestrator.Server{Pool: pool, RDB: rdb, Prefix: "dto:"}
+	mux := http.NewServeMux()
+	srv.Register(mux)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/v1/workers?active_since=5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list workers status: got %d", resp.StatusCode)
+	}
+	var out struct {
+		Workers []struct {
+			ID       string  `json:"id"`
+			Hostname *string `json:"hostname"`
+		} `json:"workers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range out.Workers {
+		if w.ID == workerID {
+			found = true
+			if w.Hostname == nil || *w.Hostname != "test-host" {
+				t.Fatalf("worker hostname: %+v", w)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("worker %q not in list: %+v", workerID, out.Workers)
+	}
+}
