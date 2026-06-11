@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -25,7 +24,6 @@ func ReclaimStaleRunningOnce(ctx context.Context, pool *pgxpool.Pool, rdb *gored
 		return 0, nil
 	}
 
-	readyKey := appredis.ReadyList(cfg.RedisKeyPrefix, appredis.DefaultPriority)
 	reason := "stale running: no lease (reclaimed by orchestrator)"
 
 	for _, id := range ids {
@@ -47,18 +45,13 @@ func ReclaimStaleRunningOnce(ctx context.Context, pool *pgxpool.Pool, rdb *gored
 		}
 		_ = db.RefreshJobStatus(ctx, pool, jobID)
 
-		reserved, err := appredis.TryReservePending(ctx, rdb, cfg.RedisKeyPrefix, id.String(), 5*time.Minute)
+		enqueued, err := EnqueueDueTaskID(ctx, pool, rdb, cfg, id)
 		if err != nil {
 			return reclaimed, err
 		}
-		if !reserved {
-			continue
+		if enqueued {
+			reclaimed++
 		}
-		if err := appredis.EnqueueReady(ctx, rdb, readyKey, id.String()); err != nil {
-			_ = appredis.ReleasePending(ctx, rdb, cfg.RedisKeyPrefix, id.String())
-			return reclaimed, err
-		}
-		reclaimed++
 	}
 	return reclaimed, nil
 }

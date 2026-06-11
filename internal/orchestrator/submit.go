@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,12 +13,18 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 )
 
-// SubmitTask creates a job with one queued task, commits, then enqueues the task ID on the default ready list.
-func SubmitTask(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, prefix, kind string, payload []byte) (taskID uuid.UUID, err error) {
+// SubmitTask creates a job with one queued task. Immediate tasks are LPUSHed; future runAt uses the scheduled ZSET.
+func SubmitTask(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, prefix, kind string, payload []byte, runAt time.Time) (taskID uuid.UUID, err error) {
 	jobName := fmt.Sprintf("job-%s", uuid.New().String())
-	taskID, err = db.CreateJobWithQueuedTask(ctx, pool, jobName, "", kind, payload, 3)
+	taskID, err = db.CreateJobWithQueuedTask(ctx, pool, jobName, "", kind, payload, 3, runAt)
 	if err != nil {
 		return uuid.Nil, err
+	}
+	if runAt.After(time.Now()) {
+		if err := appredis.ScheduleTask(ctx, rdb, prefix, taskID.String(), runAt); err != nil {
+			return uuid.Nil, err
+		}
+		return taskID, nil
 	}
 	if err := appredis.EnqueueTaskIDs(ctx, rdb, prefix, appredis.DefaultPriority, []string{taskID.String()}); err != nil {
 		return uuid.Nil, err

@@ -219,13 +219,8 @@ func (r *Runtime) processTask(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	r.refreshJob(context.Background(), task.JobID)
-	if _, err := appredis.TryReservePending(ctx, r.rdb, r.cfg.RedisKeyPrefix, task.ID.String(), 5*time.Minute); err != nil {
-		log.Printf("worker: retry reserve: %v", err)
-		return
-	}
-	if err := appredis.EnqueueReady(ctx, r.rdb, r.readyKey, task.ID.String()); err != nil {
-		_ = appredis.ReleasePending(ctx, r.rdb, r.cfg.RedisKeyPrefix, task.ID.String())
-		log.Printf("worker: requeue: %v", err)
+	if err := appredis.ScheduleTask(ctx, r.rdb, r.cfg.RedisKeyPrefix, task.ID.String(), after); err != nil {
+		log.Printf("worker: schedule retry: %v", err)
 	}
 }
 

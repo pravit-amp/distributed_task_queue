@@ -34,6 +34,19 @@ var (
 	ErrTaskNotClaimable = errors.New("db: task not claimable")
 )
 
+// TaskScheduleState reports whether a task exists, its status, and whether scheduled_at has passed.
+func TaskScheduleState(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) (status string, due bool, found bool, err error) {
+	const q = `SELECT status, scheduled_at <= now() AS due FROM tasks WHERE id = $1`
+	err = pool.QueryRow(ctx, q, id).Scan(&status, &due)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, false, nil
+		}
+		return "", false, false, err
+	}
+	return status, due, true, nil
+}
+
 // GetTaskByID loads a task by primary key.
 func GetTaskByID(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) (Task, error) {
 	const q = `

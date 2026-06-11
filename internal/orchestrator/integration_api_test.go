@@ -3,14 +3,17 @@ package orchestrator_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/distributed_task_queue/distributed_task_queue/internal/config"
 	"github.com/distributed_task_queue/distributed_task_queue/internal/db"
 	"github.com/distributed_task_queue/distributed_task_queue/internal/orchestrator"
 	appredis "github.com/distributed_task_queue/distributed_task_queue/internal/redis"
@@ -220,5 +223,89 @@ func TestIntegration_ListWorkers(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("worker %q not in list: %+v", workerID, out.Workers)
+	}
+}
+
+func TestIntegration_SubmitDelayedTask(t *testing.T) {
+	dsn := os.Getenv("CRDB_DSN")
+	if dsn == "" {
+		t.Skip("CRDB_DSN not set")
+	}
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "127.0.0.1:6379"
+	}
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Skipf("database unavailable: %v", err)
+	}
+
+	rdb := appredis.New(redisAddr)
+	t.Cleanup(func() { _ = rdb.Close() })
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Skipf("redis unavailable: %v", err)
+	}
+
+	prefix := "dto:itest:" + uuid.NewString() + ":"
+	cfg := config.Config{RedisKeyPrefix: prefix, ReconcileInterval: time.Second}
+	srv := &orchestrator.Server{Pool: pool, RDB: rdb, Prefix: prefix}
+	mux := http.NewServeMux()
+	srv.Register(mux)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	runAt := time.Now().Add(2 * time.Second).UTC()
+	body := fmt.Sprintf(`{"kind":"echo","payload":{"n":1},"run_at":%q}`, runAt.Format(time.RFC3339))
+	resp, err := http.Post(ts.URL+"/v1/tasks", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("submit status: got %d", resp.StatusCode)
+	}
+	var sub struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&sub); err != nil {
+		t.Fatal(err)
+	}
+
+	readyKey := appredis.ReadyList(prefix, appredis.DefaultPriority)
+	readyLen, err := appredis.ReadyLen(ctx, rdb, readyKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readyLen != 0 {
+		t.Fatalf("ready list before run_at: got %d want 0", readyLen)
+	}
+	zKey := appredis.ScheduledZSet(prefix)
+	score, err := rdb.ZScore(ctx, zKey, sub.TaskID).Result()
+	if err != nil {
+		t.Fatalf("task not in scheduled zset: %v", err)
+	}
+	if int64(score) != runAt.UnixMilli() {
+		t.Fatalf("zset score: got %v want %d", score, runAt.UnixMilli())
+	}
+
+	time.Sleep(3 * time.Second)
+	n, err := orchestrator.ReconcileOnce(ctx, pool, rdb, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 1 {
+		t.Fatalf("reconcile enqueued: got %d want >= 1", n)
+	}
+	readyLen, err = appredis.ReadyLen(ctx, rdb, readyKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readyLen < 1 {
+		t.Fatalf("ready list after reconcile: got %d want >= 1", readyLen)
 	}
 }

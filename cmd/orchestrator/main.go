@@ -74,6 +74,7 @@ func main() {
 func reconcileLoop(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, cfg config.Config) {
 	t := time.NewTicker(cfg.ReconcileInterval)
 	defer t.Stop()
+	wake := appredis.WakeNotifications(ctx, rdb, cfg.RedisKeyPrefix)
 	for {
 		n, err := orchestrator.ReconcileOnce(ctx, pool, rdb, cfg)
 		if err != nil {
@@ -104,6 +105,7 @@ func reconcileLoop(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client,
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-wake:
 		}
 	}
 }

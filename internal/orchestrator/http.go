@@ -21,6 +21,7 @@ type Server struct {
 type submitRequest struct {
 	Kind    string          `json:"kind"`
 	Payload json.RawMessage `json:"payload"`
+	RunAt   *string         `json:"run_at"`
 }
 
 type submitResponse struct {
@@ -87,7 +88,16 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if len(req.Payload) == 0 {
 		payload = nil
 	}
-	id, err := SubmitTask(r.Context(), s.Pool, s.RDB, s.Prefix, req.Kind, payload)
+	runAt := time.Now()
+	if req.RunAt != nil && *req.RunAt != "" {
+		t, err := time.Parse(time.RFC3339, *req.RunAt)
+		if err != nil {
+			http.Error(w, "run_at must be RFC3339 (e.g. 2026-06-12T15:00:00Z)", http.StatusBadRequest)
+			return
+		}
+		runAt = t
+	}
+	id, err := SubmitTask(r.Context(), s.Pool, s.RDB, s.Prefix, req.Kind, payload, runAt)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
