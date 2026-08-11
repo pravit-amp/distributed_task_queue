@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
 
 CREATE INDEX IF NOT EXISTS idx_task_dependencies_depends ON task_dependencies (depends_on_task_id);
 
+-- attempt_number is NOT unique per task_id and must not be constrained to be: reclaiming a stale
+-- running task rolls tasks.attempt back so the reclaim does not consume a retry, and the retried
+-- run reuses the number its abandoned ('dead') run already wrote. The run key is id; order history
+-- by started_at. See the task_runs invariant in INSTRUCTIONS.md section 4.
 CREATE TABLE IF NOT EXISTS task_runs (
     id UUID NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
     task_id UUID NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,

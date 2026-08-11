@@ -117,6 +117,16 @@ func (r *Runtime) runLoop(ctx context.Context) {
 	}
 }
 
+// releasePending clears the enqueue marker for id on a context independent of the caller's, so
+// the release still lands when the task context is already cancelled or its database call failed.
+func (r *Runtime) releasePending(id uuid.UUID) {
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := appredis.ReleasePending(cctx, r.rdb, r.cfg.RedisKeyPrefix, id.String()); err != nil {
+		log.Printf("worker: release pending %s: %v", id, err)
+	}
+}
+
 func (r *Runtime) processTask(ctx context.Context, id uuid.UUID) {
 	leaseKey := appredis.LeaseTask(r.cfg.RedisKeyPrefix, id.String())
 	defer func() {
@@ -127,13 +137,21 @@ func (r *Runtime) processTask(ctx context.Context, id uuid.UUID) {
 
 	task, err := db.ClaimQueuedTask(ctx, r.pool, id)
 	if err != nil {
+		// BRPOP already took this id off the ready list, so this worker owns the delivery.
+		// The claim did not stick, so the delivery has to be handed back: leaving the marker
+		// set makes the task queued, due, and off the ready list, with EnqueueDueTaskID
+		// reading the marker as "already enqueued" and never re-pushing it. Releasing is safe
+		// even when another worker won the claim - it has already released the marker itself,
+		// and EnqueueDueTaskID re-checks status before pushing, so a running task is not
+		// re-enqueued. Use a fresh context: ctx is typically cancelled on shutdown.
+		r.releasePending(id)
 		if errors.Is(err, db.ErrTaskNotClaimable) {
 			return
 		}
 		log.Printf("worker: claim %s: %v", id, err)
 		return
 	}
-	_ = appredis.ReleasePending(ctx, r.rdb, r.cfg.RedisKeyPrefix, task.ID.String())
+	r.releasePending(task.ID)
 	r.refreshJob(context.Background(), task.JobID)
 
 	runID, err := db.InsertTaskRun(ctx, r.pool, task.ID, task.Attempt, r.cfg.WorkerID)

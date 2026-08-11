@@ -34,7 +34,13 @@ func ReadyLen(ctx context.Context, rdb *goredis.Client, key string) (int64, erro
 	return rdb.LLen(ctx, key).Result()
 }
 
-// EnqueueTaskIDs LPUSHes each task ID on the default ready list after TryReservePending.
+// EnqueueTaskIDs LPUSHes each task ID on the ready list for priority, taking a pending marker for
+// each so the reconciler does not immediately push it again.
+//
+// This is the submit path, for ids that are new and therefore cannot already be in flight, so it
+// pushes unconditionally and ignores whether the reservation was won. Do not copy that pattern
+// into a re-delivery path: there, an existing marker means a delivery is already in flight and
+// pushing anyway would duplicate it. Use EnqueueDueTaskID, which honours the reservation.
 func EnqueueTaskIDs(ctx context.Context, rdb *goredis.Client, prefix, priority string, ids []string) error {
 	key := ReadyList(prefix, priority)
 	for _, id := range ids {

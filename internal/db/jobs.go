@@ -127,40 +127,46 @@ INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES ($1, $2)`, ti
 
 // RefreshJobStatus sets jobs.status from tasks: any failed → failed; all completed → completed;
 // all cancelled → cancelled; otherwise running.
+//
+// The counts and the write are one statement on purpose. Splitting them into a SELECT and a
+// later UPDATE loses updates: two workers finishing tasks of the same job can both read, and
+// the one that read the earlier (less complete) snapshot can commit its status last, leaving a
+// finished job stuck at 'running' with nothing left to trigger another refresh. As a single
+// statement this is an implicit transaction, so the read of tasks and the write to jobs share
+// one timestamp and CockroachDB retries it internally when a concurrent refresh conflicts.
 func RefreshJobStatus(ctx context.Context, pool *pgxpool.Pool, jobID uuid.UUID) error {
+	// n_total = 0 leaves the row untouched rather than deriving a status from no tasks;
+	// it is returned so the caller can tell "job has no tasks" from "job does not exist".
 	const q = `
-SELECT
-	count(*) FILTER (WHERE status = 'failed') AS n_failed,
-	count(*) FILTER (WHERE status = 'completed') AS n_done,
-	count(*) FILTER (WHERE status = 'cancelled') AS n_cancelled,
-	count(*) AS n_total
-FROM tasks WHERE job_id = $1`
-	var nFailed, nDone, nCancel, nTotal int
-	if err := pool.QueryRow(ctx, q, jobID).Scan(&nFailed, &nDone, &nCancel, &nTotal); err != nil {
+WITH agg AS (
+	SELECT
+		count(*) FILTER (WHERE status = 'failed') AS n_failed,
+		count(*) FILTER (WHERE status = 'completed') AS n_done,
+		count(*) FILTER (WHERE status = 'cancelled') AS n_cancelled,
+		count(*) AS n_total
+	FROM tasks WHERE job_id = $1
+)
+UPDATE jobs SET
+	status = CASE
+		WHEN agg.n_total = 0 THEN jobs.status
+		WHEN agg.n_failed > 0 THEN 'failed'
+		WHEN agg.n_cancelled = agg.n_total THEN 'cancelled'
+		WHEN agg.n_done + agg.n_cancelled = agg.n_total THEN 'completed'
+		ELSE 'running'
+	END,
+	updated_at = CASE WHEN agg.n_total = 0 THEN jobs.updated_at ELSE now() END
+FROM agg
+WHERE jobs.id = $1
+RETURNING agg.n_total`
+	var nTotal int
+	if err := pool.QueryRow(ctx, q, jobID).Scan(&nTotal); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("db: refresh job: no job row for %s", jobID)
+		}
 		return err
 	}
 	if nTotal == 0 {
 		return fmt.Errorf("db: refresh job: no tasks for job %s", jobID)
-	}
-	var status string
-	switch {
-	case nFailed > 0:
-		status = "failed"
-	case nDone+nCancel == nTotal:
-		if nCancel == nTotal {
-			status = "cancelled"
-		} else {
-			status = "completed"
-		}
-	default:
-		status = "running"
-	}
-	tag, err := pool.Exec(ctx, `UPDATE jobs SET status = $2, updated_at = now() WHERE id = $1`, jobID, status)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("db: refresh job: no job row for %s", jobID)
 	}
 	return nil
 }

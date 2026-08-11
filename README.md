@@ -80,6 +80,35 @@ powershell -ExecutionPolicy Bypass -File .\scripts\migrate.ps1
 
 Copy [`.env.example`](.env.example) to `.env` and load it in your shell if you use a tool that reads `.env` automatically; otherwise set `CRDB_DSN` / `REDIS_ADDR` as in the table below.
 
+## Three-node cluster (failover testing)
+
+[`docker-compose.multinode.yml`](docker-compose.multinode.yml) runs three CockroachDB nodes plus Redis, so you can kill a node and watch the system recover. The single-node compose above is enough for normal development.
+
+```bash
+make cluster-up
+make cluster-migrate
+make cluster-status
+```
+
+Point both binaries at **all three** nodes so `pgx` fails over when one dies:
+
+```bash
+export CRDB_DSN='postgresql://root@127.0.0.1:26257,127.0.0.1:26258,127.0.0.1:26259/defaultdb?sslmode=disable'
+```
+
+- **SQL:** `26257` / `26258` / `26259` (nodes 1–3) — **Admin UI:** `8089` / `8090` / `8091` — **Redis:** `6379`
+- Tear down with `make cluster-down` (this also removes volumes).
+
+To exercise the reclaim and re-delivery paths, submit load while killing a node. The cluster keeps quorum with two of three nodes, so writes continue while in-flight workers fail mid-commit:
+
+```bash
+docker kill dtq-multinode-crdb1-1
+```
+
+Restart it with `docker start dtq-multinode-crdb1-1`. Tasks whose worker failed to commit are picked up by `ReclaimStaleRunningOnce` once `STALE_RUNNING_AFTER` passes with no lease. Lower `RECONCILE_INTERVAL` and `LEASE_DURATION` (e.g. `5s` and `10s`) to see it happen in seconds rather than minutes.
+
+> The integration tests share one database and `ReconcileOnce` scans it globally, so a running orchestrator or worker will compete with the test suite for tasks and cause spurious failures. Stop both before running `go test`.
+
 ## Database migrations (any cluster)
 
 Apply the initial schema:
@@ -104,8 +133,14 @@ Loaded by both binaries via [`internal/config`](internal/config/config.go). `CRD
 | `STALE_RUNNING_AFTER` | `2 × LEASE_DURATION` | Min time a task stays `running` before the reconciler may reclaim it if the Redis lease key is missing |
 | `WORKER_ID` | random UUID | Stable worker identity if set |
 | `WORKER_CONCURRENCY` | `1` | Parallel BRPOP worker loops |
+| `WORKER_HEARTBEAT_INTERVAL` | `30s` | How often the worker upserts its `workers` row (minimum `1s`). **Not** the Redis lease heartbeat — see below |
 | `LEASE_DURATION` | `30s` | Logical lease window; Redis key TTL adds a buffer |
 | `RETRY_BACKOFF` | `5s` | Delay before a failed task is re-queued (when attempts remain) |
+
+There are **two** unrelated heartbeats, and only one is configurable by environment:
+
+- **Worker registry heartbeat** — `WORKER_HEARTBEAT_INTERVAL`, one per process, upserts the `workers` row for dashboards. Nothing in the claim path depends on it.
+- **Lease heartbeat** — one per *running task*, extends the Redis lease TTL so the orchestrator does not reclaim work that is still running. It is `pkg/worker.Options.HeartbeatEvery` (**5s** default), set in code when constructing the runtime; `cmd/worker` passes the zero value, so **no environment variable changes it**. This is the one that matters for reclaim: if it stops, the lease expires and `ReclaimStaleRunningOnce` takes the task back.
 
 ## Run (end-to-end)
 
@@ -149,6 +184,12 @@ curl -sS "http://127.0.0.1:8080/v1/tasks/<task_id>"
 curl -sS "http://127.0.0.1:8080/v1/jobs/<job_id>"
 ```
 
+`GET /v1/workers` lists workers that have heartbeated recently (see `WORKER_HEARTBEAT_INTERVAL`). The window defaults to 2 minutes; `?active_since=` takes any positive duration.
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/workers?active_since=5m"
+```
+
 Integration tests that hit the DB and Redis run when `CRDB_DSN` is set (e.g. after `docker compose up`):
 
 ```bash
@@ -156,12 +197,15 @@ set CRDB_DSN=postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable
 go test ./internal/orchestrator/ -count=1 -v
 ```
 
-Jobs move **`pending` → `running` → `completed`** (or **`failed`**) as tasks finish; the orchestrator **reconciler** periodically re-enqueues **`queued`** rows that are due (`scheduled_at <= now()`), using Redis **pending** markers to avoid spamming duplicate LPUSHes. If a worker dies after claiming a task, the Redis lease **TTL** expires (heartbeats stop); the reconciler also **reclaims** long-running `running` rows with **no lease**—closing the open `task_run`, re-queuing the task (same retry budget), and LPUSHing again.
+Jobs move **`pending` → `running` → `completed`** (or **`failed`**) as tasks finish; the orchestrator **reconciler** periodically re-enqueues **`queued`** rows that are due (`scheduled_at <= now()`), using Redis **pending** markers to avoid spamming duplicate LPUSHes. If a worker dies after claiming a task, the Redis lease **TTL** expires (heartbeats stop); the reconciler also **reclaims** long-running `running` rows with **no lease**—closing the open `task_run` as **`dead`**, re-queuing the task (same retry budget), releasing the pending marker left by the abandoned delivery, and LPUSHing again.
+
+A reclaimed task keeps its attempt number, so `task_runs` holds a `dead` row and its retry sharing one `attempt_number`. That is intended: `(task_id, attempt_number)` is **not** unique — see the `attempt` invariant in [INSTRUCTIONS.md §4](INSTRUCTIONS.md).
 
 ## Layout
 
 - [`docker-compose.yml`](docker-compose.yml) — local CockroachDB + Redis
-- [`Makefile`](Makefile) — `make compose-up`, `make migrate`, …
+- [`docker-compose.multinode.yml`](docker-compose.multinode.yml) — three-node CockroachDB + Redis for failover testing
+- [`Makefile`](Makefile) — `make compose-up`, `make migrate`, `make cluster-up`, …
 - `scripts/` — `migrate.sh` / `migrate.ps1` / `migrate.cmd`, `verify.cmd` (same checks as CI / `make verify`)
 - `cmd/orchestrator` — HTTP API, DB ping, task submission
 - `cmd/worker` — worker process (`echo` demo handler)

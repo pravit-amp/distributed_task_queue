@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/distributed_task_queue/distributed_task_queue/internal/config"
 	"github.com/distributed_task_queue/distributed_task_queue/internal/db"
@@ -69,6 +71,7 @@ func TestIntegration_SubmitAndReadTaskAndJob(t *testing.T) {
 	if sub.TaskID == "" {
 		t.Fatal("empty task_id")
 	}
+	cleanupSubmittedTask(t, pool, rdb, prefix, sub.TaskID)
 
 	getTask, err := http.Get(ts.URL + "/v1/tasks/" + sub.TaskID)
 	if err != nil {
@@ -115,6 +118,35 @@ func TestIntegration_SubmitAndReadTaskAndJob(t *testing.T) {
 	if job.ID != task.JobID || len(job.Tasks) != 1 {
 		t.Fatalf("job: %+v", job)
 	}
+}
+
+// cleanupSubmittedTask removes what submitting a task leaves behind: the job row, which cascades
+// to the task and its runs, and the Redis keys under this test's prefix.
+//
+// The database and Redis are shared with the rest of the suite and across runs, so skipping this
+// leaves a queued, due task that every later reconcile - in any test - keeps enqueueing, plus a
+// ready list that has no TTL and so never goes away. That accumulation is what makes assertions
+// on global counts (ReconcileOnce's return, ready list length) unstable, so tests that submit
+// must clean up even though nothing in a single run depends on it.
+func cleanupSubmittedTask(t *testing.T, pool *pgxpool.Pool, rdb *goredis.Client, prefix, taskID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		// A fresh context: the test's may already be cancelled by the time cleanup runs.
+		ctx := context.Background()
+		var jobID uuid.UUID
+		if err := pool.QueryRow(ctx, `SELECT job_id FROM tasks WHERE id = $1`, taskID).Scan(&jobID); err != nil {
+			t.Logf("cleanup: look up job for task %s: %v", taskID, err)
+		} else if _, err := pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, jobID); err != nil {
+			t.Logf("cleanup: delete job %s: %v", jobID, err)
+		}
+		if err := rdb.Del(ctx,
+			appredis.ReadyList(prefix, appredis.DefaultPriority),
+			appredis.ScheduledZSet(prefix),
+			appredis.PendingEnqueueKey(prefix, taskID),
+		).Err(); err != nil {
+			t.Logf("cleanup: delete redis keys for %s: %v", prefix, err)
+		}
+	})
 }
 
 func TestIntegration_GetTask_notFound(t *testing.T) {
@@ -281,6 +313,8 @@ func TestIntegration_SubmitDelayedTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cleanupSubmittedTask(t, pool, rdb, prefix, sub.TaskID)
+
 	readyKey := appredis.ReadyList(prefix, appredis.DefaultPriority)
 	readyLen, err := appredis.ReadyLen(ctx, rdb, readyKey)
 	if err != nil {
@@ -298,19 +332,46 @@ func TestIntegration_SubmitDelayedTask(t *testing.T) {
 		t.Fatalf("zset score: got %v want %d", score, runAt.UnixMilli())
 	}
 
-	time.Sleep(3 * time.Second)
-	n, err := orchestrator.ReconcileOnce(ctx, pool, rdb, cfg)
-	if err != nil {
+	// Poll instead of sleeping a fixed 3s and reconciling exactly once. run_at is set from this
+	// process's clock but "due" is decided by the database's, so a single reconcile fired at a
+	// hardcoded instant makes the test a race against clock offset and scheduling delay.
+	//
+	// Assert on this task id, never on ReconcileOnce's count or the ready list's length: both
+	// aggregate over every due task in the database, which is shared with the rest of the suite
+	// and retains rows from earlier runs. A count assertion passes when unrelated leftovers are
+	// enqueued and fails when they are absent, neither of which says anything about this task.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := orchestrator.ReconcileOnce(ctx, pool, rdb, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if readyListContains(t, ctx, rdb, readyKey, sub.TaskID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			// Say why it never arrived, so a real regression is not read as a slow machine.
+			var status string
+			var schedAt, dbNow time.Time
+			if err := pool.QueryRow(ctx, `
+SELECT status, scheduled_at, now() FROM tasks WHERE id = $1`, sub.TaskID).Scan(&status, &schedAt, &dbNow); err != nil {
+				t.Fatal(err)
+			}
+			t.Fatalf("task %s never reached the ready list: status=%q scheduled_at=%s db now()=%s due=%v",
+				sub.TaskID, status, schedAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano),
+				!schedAt.After(dbNow))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// Exactly once: the ZSET entry must be removed as part of enqueueing, so that repeated
+	// reconcile passes over a still-undelivered task do not push it again.
+	if _, err := orchestrator.ReconcileOnce(ctx, pool, rdb, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if n < 1 {
-		t.Fatalf("reconcile enqueued: got %d want >= 1", n)
+	if got := countInReadyList(t, ctx, rdb, readyKey, sub.TaskID); got != 1 {
+		t.Errorf("task %s appears %d times on the ready list after a second reconcile, want exactly 1", sub.TaskID, got)
 	}
-	readyLen, err = appredis.ReadyLen(ctx, rdb, readyKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if readyLen < 1 {
-		t.Fatalf("ready list after reconcile: got %d want >= 1", readyLen)
+	if err := rdb.ZScore(ctx, zKey, sub.TaskID).Err(); err != goredis.Nil {
+		t.Errorf("scheduled zset still holds %s after enqueue: %v", sub.TaskID, err)
 	}
 }
