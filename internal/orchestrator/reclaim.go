@@ -14,7 +14,8 @@ import (
 
 const reclaimBatch = 200
 
-// ReclaimStaleRunningOnce finds long-running tasks with no Redis lease, returns them to queued, and LPUSHes after TryReservePending.
+// ReclaimStaleRunningOnce finds long-running tasks with no Redis lease, returns them to queued,
+// drops the stale pending marker left by the abandoned delivery, and LPUSHes after TryReservePending.
 func ReclaimStaleRunningOnce(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, cfg config.Config) (reclaimed int, err error) {
 	ids, err := db.ListStaleRunningCandidates(ctx, pool, cfg.StaleRunningAfter, reclaimBatch)
 	if err != nil {
@@ -44,6 +45,15 @@ func ReclaimStaleRunningOnce(ctx context.Context, pool *pgxpool.Pool, rdb *gored
 			return reclaimed, err
 		}
 		_ = db.RefreshJobStatus(ctx, pool, jobID)
+
+		// The delivery that put this task in flight has been abandoned, so its pending
+		// marker is stale. Without this the marker outlives the reclaim, EnqueueDueTaskID
+		// reads it as "already enqueued" and skips the LPUSH, and only the worker's
+		// post-claim ReleasePending would clear it - which cannot run because the task is
+		// never delivered. Release before enqueueing so the reservation below can succeed.
+		if err := appredis.ReleasePending(ctx, rdb, cfg.RedisKeyPrefix, id.String()); err != nil {
+			return reclaimed, err
+		}
 
 		enqueued, err := EnqueueDueTaskID(ctx, pool, rdb, cfg, id)
 		if err != nil {
