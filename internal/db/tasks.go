@@ -93,6 +93,9 @@ ORDER BY name ASC, id ASC`
 
 // ClaimQueuedTask atomically increments attempt, sets status=running, and timestamps for a queued task.
 // If the task is not queued, returns ErrTaskNotClaimable.
+//
+// attempt counts consumed retry budget, not deliveries: ReclaimStaleRunningTask rolls it back by
+// one, so claiming a reclaimed task re-issues the attempt number its abandoned run already used.
 func ClaimQueuedTask(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) (Task, error) {
 	const q = `
 UPDATE tasks SET
@@ -117,6 +120,10 @@ RETURNING id, job_id, name, kind, status, payload, max_attempts, attempt, schedu
 }
 
 // InsertTaskRun records the start of an attempt; status is running.
+//
+// attemptNumber is deliberately not unique per task: a task reclaimed after a lost lease retries
+// the same attempt number, so its history holds one 'dead' row and one live row that share it.
+// The returned run id is the run key; order history by started_at, never by attempt_number.
 func InsertTaskRun(ctx context.Context, pool *pgxpool.Pool, taskID uuid.UUID, attemptNumber int, workerID string) (runID uuid.UUID, err error) {
 	const q = `
 INSERT INTO task_runs (task_id, attempt_number, worker_id, status)
