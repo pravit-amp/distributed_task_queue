@@ -26,6 +26,11 @@ type Options struct {
 	// DefaultTimeout caps handler execution when the task does not specify its own deadline.
 	DefaultTimeout time.Duration
 	// HeartbeatEvery is the interval between Redis lease extensions while a handler runs.
+	// Keep it well under the lease duration: if extensions stop, the lease key expires and the
+	// orchestrator reclaims the task as stale while the handler is still running.
+	//
+	// This is not the WORKER_HEARTBEAT_INTERVAL environment variable, which is the separate
+	// per-process `workers` table registry heartbeat. HeartbeatEvery is set in code only.
 	HeartbeatEvery time.Duration
 }
 
