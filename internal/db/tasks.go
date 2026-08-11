@@ -131,63 +131,47 @@ RETURNING id`
 
 // CompleteTaskSuccess marks the run succeeded and the task completed in one transaction.
 func CompleteTaskSuccess(ctx context.Context, pool *pgxpool.Pool, runID, taskID uuid.UUID) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, `
+	return InTx(ctx, pool, "complete_task_success", func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 UPDATE task_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`, runID); err != nil {
-		return err
-	}
-	tag, err := tx.Exec(ctx, `
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
 UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now(), last_error = NULL WHERE id = $1`, taskID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("db: complete task: no row for id %s", taskID)
-	}
-	return tx.Commit(ctx)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("db: complete task: no row for id %s", taskID)
+		}
+		return nil
+	})
 }
 
 // FailTaskRetry marks the run failed, requeues the task with last_error and scheduled_at, for another attempt.
 func FailTaskRetry(ctx context.Context, pool *pgxpool.Pool, runID, taskID uuid.UUID, errMsg string, runAfter time.Time) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, `
+	return InTx(ctx, pool, "fail_task_retry", func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 UPDATE task_runs SET status = 'failed', finished_at = now(), error = $2 WHERE id = $1`, runID, errMsg); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
+			return err
+		}
+		_, err := tx.Exec(ctx, `
 UPDATE tasks SET status = 'queued', last_error = $2, scheduled_at = $3, updated_at = now() WHERE id = $1`,
-		taskID, errMsg, runAfter); err != nil {
+			taskID, errMsg, runAfter)
 		return err
-	}
-	return tx.Commit(ctx)
+	})
 }
 
 // FailTaskPermanent marks the run failed and the task failed (no further retries).
 func FailTaskPermanent(ctx context.Context, pool *pgxpool.Pool, runID, taskID uuid.UUID, errMsg string) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, `
+	return InTx(ctx, pool, "fail_task_permanent", func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 UPDATE task_runs SET status = 'failed', finished_at = now(), error = $2 WHERE id = $1`, runID, errMsg); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
+			return err
+		}
+		_, err := tx.Exec(ctx, `
 UPDATE tasks SET status = 'failed', finished_at = now(), last_error = $2, updated_at = now() WHERE id = $1`,
-		taskID, errMsg); err != nil {
+			taskID, errMsg)
 		return err
-	}
-	return tx.Commit(ctx)
+	})
 }

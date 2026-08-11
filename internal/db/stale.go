@@ -45,19 +45,14 @@ LIMIT $2`
 // ReclaimStaleRunningTask marks open task_runs as failed and returns the task to queued with one attempt
 // rolled back so the next claim retries the same logical attempt budget.
 func ReclaimStaleRunningTask(ctx context.Context, pool *pgxpool.Pool, taskID uuid.UUID, reason string) (jobID uuid.UUID, err error) {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, `
+	err = InTx(ctx, pool, "reclaim_stale_running_task", func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 UPDATE task_runs SET status = 'failed', finished_at = now(), error = $2
 WHERE task_id = $1 AND status = 'running' AND finished_at IS NULL`, taskID, reason); err != nil {
-		return uuid.Nil, err
-	}
+			return err
+		}
 
-	err = tx.QueryRow(ctx, `
+		err := tx.QueryRow(ctx, `
 UPDATE tasks SET
   status = 'queued',
   attempt = GREATEST(attempt - 1, 0),
@@ -67,13 +62,12 @@ UPDATE tasks SET
   updated_at = now()
 WHERE id = $1 AND status = 'running'
 RETURNING job_id`, taskID, reason).Scan(&jobID)
-	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return uuid.Nil, ErrTaskNotReclaimable
+			return ErrTaskNotReclaimable
 		}
-		return uuid.Nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		return err
+	})
+	if err != nil {
 		return uuid.Nil, err
 	}
 	return jobID, nil

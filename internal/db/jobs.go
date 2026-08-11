@@ -52,24 +52,18 @@ type TaskSpec struct {
 
 // CreateJobWithQueuedTask inserts a pending job and one queued task in a single transaction.
 func CreateJobWithQueuedTask(ctx context.Context, pool *pgxpool.Pool, jobName, taskName, kind string, payload []byte, maxAttempts int, scheduledAt time.Time) (taskID uuid.UUID, err error) {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	defer tx.Rollback(ctx)
-
-	var jobID uuid.UUID
-	if err := tx.QueryRow(ctx, `
+	err = InTx(ctx, pool, "create_job_with_queued_task", func(ctx context.Context, tx pgx.Tx) error {
+		var jobID uuid.UUID
+		if err := tx.QueryRow(ctx, `
 INSERT INTO jobs (name, status) VALUES ($1, 'pending') RETURNING id`, jobName).Scan(&jobID); err != nil {
-		return uuid.Nil, err
-	}
-	if err := tx.QueryRow(ctx, `
+			return err
+		}
+		return tx.QueryRow(ctx, `
 INSERT INTO tasks (job_id, name, kind, status, payload, max_attempts, attempt, scheduled_at)
 VALUES ($1, $2, $3, 'queued', $4, $5, 0, $6)
-RETURNING id`, jobID, taskName, kind, payload, maxAttempts, scheduledAt).Scan(&taskID); err != nil {
-		return uuid.Nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+RETURNING id`, jobID, taskName, kind, payload, maxAttempts, scheduledAt).Scan(&taskID)
+	})
+	if err != nil {
 		return uuid.Nil, err
 	}
 	return taskID, nil
@@ -81,51 +75,51 @@ func CreateJobWithTasks(ctx context.Context, pool *pgxpool.Pool, jobName string,
 	if len(specs) == 0 {
 		return uuid.Nil, nil, nil, fmt.Errorf("db: at least one task is required")
 	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return uuid.Nil, nil, nil, err
-	}
-	defer tx.Rollback(ctx)
+	err = InTx(ctx, pool, "create_job_with_tasks", func(ctx context.Context, tx pgx.Tx) error {
+		// Reset accumulators: a retry re-runs this closure from scratch, and the database
+		// rollback does not undo appends to initialEnqueue from the failed attempt.
+		nameToID = make(map[string]uuid.UUID, len(specs))
+		initialEnqueue = nil
 
-	if err := tx.QueryRow(ctx, `
-INSERT INTO jobs (name, status) VALUES ($1, 'pending') RETURNING id`, jobName).Scan(&jobID); err != nil {
-		return uuid.Nil, nil, nil, err
-	}
-
-	nameToID = make(map[string]uuid.UUID, len(specs))
-	for _, sp := range specs {
-		st := "pending"
-		if len(sp.DependsOn) == 0 {
-			st = "queued"
-		}
-		var tid uuid.UUID
 		if err := tx.QueryRow(ctx, `
+INSERT INTO jobs (name, status) VALUES ($1, 'pending') RETURNING id`, jobName).Scan(&jobID); err != nil {
+			return err
+		}
+
+		for _, sp := range specs {
+			st := "pending"
+			if len(sp.DependsOn) == 0 {
+				st = "queued"
+			}
+			var tid uuid.UUID
+			if err := tx.QueryRow(ctx, `
 INSERT INTO tasks (job_id, name, kind, status, payload, max_attempts, attempt, scheduled_at)
 VALUES ($1, $2, $3, $4, $5, $6, 0, now())
 RETURNING id`, jobID, sp.Name, sp.Kind, st, sp.Payload, maxAttempts).Scan(&tid); err != nil {
-			return uuid.Nil, nil, nil, err
-		}
-		nameToID[sp.Name] = tid
-		if st == "queued" {
-			initialEnqueue = append(initialEnqueue, tid)
-		}
-	}
-
-	for _, sp := range specs {
-		tid := nameToID[sp.Name]
-		for _, depName := range sp.DependsOn {
-			did, ok := nameToID[depName]
-			if !ok {
-				return uuid.Nil, nil, nil, fmt.Errorf("db: unknown dependency name %q for task %q", depName, sp.Name)
+				return err
 			}
-			if _, err := tx.Exec(ctx, `
+			nameToID[sp.Name] = tid
+			if st == "queued" {
+				initialEnqueue = append(initialEnqueue, tid)
+			}
+		}
+
+		for _, sp := range specs {
+			tid := nameToID[sp.Name]
+			for _, depName := range sp.DependsOn {
+				did, ok := nameToID[depName]
+				if !ok {
+					return fmt.Errorf("db: unknown dependency name %q for task %q", depName, sp.Name)
+				}
+				if _, err := tx.Exec(ctx, `
 INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES ($1, $2)`, tid, did); err != nil {
-				return uuid.Nil, nil, nil, err
+					return err
+				}
 			}
 		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
+		return nil
+	})
+	if err != nil {
 		return uuid.Nil, nil, nil, err
 	}
 	return jobID, nameToID, initialEnqueue, nil
