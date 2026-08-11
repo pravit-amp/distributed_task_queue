@@ -259,8 +259,13 @@ func TestIntegration_SubmitDelayedTask(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 
+	// Format with RFC3339Nano, not RFC3339: the latter emits no fractional seconds, so the
+	// server would receive a second-truncated timestamp while the assertion below compares
+	// against runAt's millisecond value. The scheduled ZSET is scored in milliseconds, so
+	// sending sub-second precision is what actually exercises it. time.Parse(time.RFC3339)
+	// on the server accepts fractional seconds even though the layout does not emit them.
 	runAt := time.Now().Add(2 * time.Second).UTC()
-	body := fmt.Sprintf(`{"kind":"echo","payload":{"n":1},"run_at":%q}`, runAt.Format(time.RFC3339))
+	body := fmt.Sprintf(`{"kind":"echo","payload":{"n":1},"run_at":%q}`, runAt.Format(time.RFC3339Nano))
 	resp, err := http.Post(ts.URL+"/v1/tasks", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
