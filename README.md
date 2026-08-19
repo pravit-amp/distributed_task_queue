@@ -80,6 +80,28 @@ powershell -ExecutionPolicy Bypass -File .\scripts\migrate.ps1
 
 Copy [`.env.example`](.env.example) to `.env` and load it in your shell if you use a tool that reads `.env` automatically; otherwise set `CRDB_DSN` / `REDIS_ADDR` as in the table below.
 
+## Nomos handlers (optional)
+
+The worker registers three handlers that drive the [Nomos](https://github.com/) compliance API, so
+one codebase audit fans out as a DAG: one `nomos.audit_file` task per file, a `nomos.traceability`
+barrier, then `nomos.report`. Each file is leased, retried and attributed independently, so a
+rate-limited call retries one file instead of the whole codebase.
+
+| Variable | Used for |
+|----------|----------|
+| `NOMOS_API_URL` | Nomos API base URL (default `http://127.0.0.1:8000`) |
+| `NOMOS_HTTP_TIMEOUT` | Backstop timeout for Nomos calls (default `10m`). Handler deadlines come from the worker execution context. |
+
+Operational notes:
+
+- **Every worker must register every kind.** The ready list is not partitioned by kind, so a
+  worker that pops an unregistered kind fails the task permanently and cascades to its dependents.
+- **Raise `LEASE_DURATION`** above the default `30s` for model-backed work. Lease heartbeats keep a
+  running task alive, but a cold local-GPU load on the first request takes minutes.
+- **Cap concurrency for the local backend.** Nomos serves `hf` from one process behind a global
+  lock, so fan-out there must run `WORKER_CONCURRENCY=1`. `WORKER_CONCURRENCY` is global rather
+  than per-kind, so a mixed fleet needs a dedicated worker pool for that backend.
+
 ## Database migrations (any cluster)
 
 Apply the initial schema:

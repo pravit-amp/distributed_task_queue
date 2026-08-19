@@ -9,6 +9,7 @@ import (
 
 	"github.com/distributed_task_queue/distributed_task_queue/internal/config"
 	"github.com/distributed_task_queue/distributed_task_queue/internal/db"
+	nomoshandlers "github.com/distributed_task_queue/distributed_task_queue/internal/handlers/nomos"
 	appredis "github.com/distributed_task_queue/distributed_task_queue/internal/redis"
 	wruntime "github.com/distributed_task_queue/distributed_task_queue/internal/worker"
 	pkgworker "github.com/distributed_task_queue/distributed_task_queue/pkg/worker"
@@ -44,7 +45,9 @@ func main() {
 		return nil
 	})
 
-	log.Printf("worker: id=%s concurrency=%d (echo handler registered)", cfg.WorkerID, cfg.WorkerConcurrency)
+	nomoshandlers.Register(rt, nomoshandlers.NewClientFromEnv())
+
+	log.Printf("worker: id=%s concurrency=%d (echo + nomos handlers registered)", cfg.WorkerID, cfg.WorkerConcurrency)
 	if err := rt.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("worker: %v", err)
 	}
